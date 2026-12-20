@@ -1,0 +1,111 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+#pragma once
+#include "config/settings.h"
+#include <QElapsedTimer>
+#include <QJsonObject>
+#include <QObject>
+#include <QTimer>
+#include <QUrl>
+#include <QWebSocket>
+#include <deque>
+#include <functional>
+#include <map>
+
+struct RpcResult
+{
+    bool ok = false;
+    QJsonValue value;
+    QString error;
+    bool uncertain = false;
+    int code = 0;
+    bool retryable() const
+    {
+        return !ok && (code == 0 || code == 10028 || code == 10040 || code == 10041 ||
+                       code == 10047 || code == 10050 || code == 10066 || code == 11051);
+    }
+};
+
+class Client : public QObject
+{
+    Q_OBJECT
+  public:
+    using Callback = std::function<void(const RpcResult&)>;
+    explicit Client(QObject* parent = nullptr);
+    ~Client() override;
+    void connectTo(const QString& id, const QString& secret, bool production,
+                   const QUrl& testEndpoint = {});
+    void stop();
+    void reconnect();
+    qint64 call(const QString& method, const QJsonObject& params, Callback callback,
+                bool mutation = false, bool priority = false,
+                std::function<bool()> beforeSend = {});
+    bool cancelQueued(qint64 requestId);
+
+    bool authenticated() const
+    {
+        return authorized;
+    }
+
+    struct ConnectionStatus
+    {
+        enum class State
+        {
+            Idle,
+            Connecting,
+            Online,
+            Offline
+        };
+        State state = State::Idle;
+        qint64 milliseconds = -1;
+        qint64 queueMilliseconds = -1;
+        bool waiting = false, slow = false;
+    };
+
+    ConnectionStatus connectionStatus() const;
+    void setTradingLimits(const QJsonObject& limits);
+    void setTradingIntervalMs(int milliseconds);
+  signals:
+    void authenticatedSession(const QJsonObject& auth);
+    void lost();
+    void notice(const QString& text);
+    void subscription(const QString& channel, const QJsonValue& data);
+
+  private:
+    static constexpr int MinimumTradingIntervalMs = scalper::Exchange::MinimumTradingIntervalMs;
+    static constexpr int InitialRetryMs = scalper::Exchange::InitialRetryMs;
+
+    struct Pending
+    {
+        Callback callback;
+        qint64 deadline;
+        bool mutation;
+        qint64 sentAt = -1;
+        std::function<bool()> beforeSend;
+        qint64 queuedAt = 0;
+        QString method;
+    };
+
+    QWebSocket socket;
+    QTimer retry, refresh, watchdog, sendTimer;
+    QElapsedTimer clock;
+    std::map<qint64, Pending> pending;
+    std::deque<std::pair<qint64, QJsonObject>> outbound;
+    QString clientId, clientSecret, refreshToken;
+    QUrl endpoint;
+    qint64 sequence = 0, lastMessage = 0, lastSent = -scalper::Exchange::ReadIntervalMs;
+    qint64 lastMutation = -MinimumTradingIntervalMs;
+    qint64 lastLatency = -1, connectionStarted = 0;
+    qint64 lastQueueDelay = -1;
+    int mutationInterval = MinimumTradingIntervalMs;
+    int configuredTradingInterval = MinimumTradingIntervalMs, accountTradingInterval = 0;
+    int retryMs = InitialRetryMs;
+    bool wanted = false, authorized = false;
+    bool connectionFailed = false;
+    void authenticate(bool renew);
+    void receiveAuthentication(const RpcResult& r, bool renew);
+    void enableHeartbeat(const QJsonObject& auth);
+    void receive(const QString& message);
+    void disconnected();
+    void sendNext();
+    void updateTradingPacing();
+};
